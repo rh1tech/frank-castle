@@ -8,62 +8,36 @@
 # Licensed under the GNU Affero General Public License v3.0 or later.
 # See LICENSE for the full license text.
 #
-# release.sh - Build the release firmware of frank-castle (M2), after
-# frank-quake2's.
+# The release images, one a board.
 #
-# Usage: ./release.sh [VERSION] [--publish]
-#   VERSION    version string (e.g. "1.00"), prompted interactively if omitted
-#   --publish  also tag vVERSION, push the tag and create a GitHub release
-#              with the UF2 (gh CLI); without it the files stay in release/
-#
-# Output: release/m2p2_frank-castle_A_BB.uf2 (M2; the sound goes over HDMI or
-#         the I2S DAC, chosen in the settings, so one firmware does both)
-# Clocks: 504 MHz CPU / 168 MHz PSRAM / 126 MHz flash, the read delays as
-# tuned on the M2 (CMakeLists.txt). USB is the keyboard/gamepad host; the
-# debug console is UART0.
+# Usage: ./release.sh [A.BB]   (asks when the version is not given)
+# Output: release/<board>_frank-castle_A_BB.uf2
 # No game data is included: the player copies the disc image to the card.
-#
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
-NC='\033[0m'
+NC='\033[0m' # No Color
 
-RELEASE_CPU_SPEED="${RELEASE_CPU_SPEED:-504}"
-RELEASE_PSRAM_SPEED="${RELEASE_PSRAM_SPEED:-168}"
-RELEASE_FLASH_SPEED="${RELEASE_FLASH_SPEED:-126}"
-
-# Build matrix: "board_variant:prefix"
-BUILD_MATRIX=(
-    "M2:m2p2_"
-)
-
-PUBLISH=0
-ARGS=()
-for a in "$@"; do
-    case "$a" in
-        --publish) PUBLISH=1 ;;
-        *) ARGS+=("$a") ;;
-    esac
-done
-
-if [ -z "$PICO_SDK_PATH" ] || [ ! -f "$PICO_SDK_PATH/pico_sdk_init.cmake" ]; then
-    export PICO_SDK_PATH="$HOME/pico/pico-sdk"
-fi
-
+# Version file
 VERSION_FILE="version.txt"
+
+# Read last version or initialize
 if [[ -f "$VERSION_FILE" ]]; then
     read -r LAST_MAJOR LAST_MINOR < "$VERSION_FILE"
 else
     LAST_MAJOR=1
     LAST_MINOR=0
 fi
+
+# Calculate next version (for default suggestion)
 NEXT_MINOR=$((LAST_MINOR + 1))
 NEXT_MAJOR=$LAST_MAJOR
 if [[ $NEXT_MINOR -ge 100 ]]; then
@@ -71,111 +45,108 @@ if [[ $NEXT_MINOR -ge 100 ]]; then
     NEXT_MINOR=0
 fi
 
+# Version input: from command line arg or interactive prompt
 echo ""
 echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${CYAN}│                  frank-castle Release Builder                   │${NC}"
+echo -e "${CYAN}│                    frank-castle Release Builder                   │${NC}"
 echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
 echo ""
 echo -e "Last version: ${YELLOW}${LAST_MAJOR}.$(printf '%02d' $LAST_MINOR)${NC}"
-echo -e "Variants: ${CYAN}${#BUILD_MATRIX[@]}${NC} (M2)"
-echo -e "Clocks:   ${CYAN}${RELEASE_CPU_SPEED}/${RELEASE_PSRAM_SPEED}/${RELEASE_FLASH_SPEED} MHz${NC}"
 echo ""
 
 DEFAULT_VERSION="${NEXT_MAJOR}.$(printf '%02d' $NEXT_MINOR)"
-if [[ ${#ARGS[@]} -gt 0 ]]; then
-    INPUT_VERSION="${ARGS[0]}"
-    echo -e "Version (from command line): ${CYAN}${INPUT_VERSION}${NC}"
+if [[ -n "$1" ]]; then
+    INPUT_VERSION="$1"
+    echo -e "Version from command line: ${GREEN}${INPUT_VERSION}${NC}"
 else
     read -p "Enter version [default: $DEFAULT_VERSION]: " INPUT_VERSION
     INPUT_VERSION=${INPUT_VERSION:-$DEFAULT_VERSION}
 fi
 
+# Parse version (handle both "1.00" and "1 00" formats)
 if [[ "$INPUT_VERSION" == *"."* ]]; then
     MAJOR="${INPUT_VERSION%%.*}"
     MINOR="${INPUT_VERSION##*.}"
 else
     read -r MAJOR MINOR <<< "$INPUT_VERSION"
 fi
+
+# Remove leading zeros for arithmetic, then re-pad
 MINOR=$((10#$MINOR))
 MAJOR=$((10#$MAJOR))
-if [[ $MAJOR -lt 0 || $MINOR -lt 0 || $MINOR -ge 100 ]]; then
-    echo -e "${RED}Error: bad version ${INPUT_VERSION}${NC}"
+
+# Validate
+if [[ $MAJOR -lt 1 ]]; then
+    echo -e "${RED}Error: Major version must be >= 1${NC}"
+    exit 1
+fi
+if [[ $MINOR -lt 0 || $MINOR -ge 100 ]]; then
+    echo -e "${RED}Error: Minor version must be 0-99${NC}"
     exit 1
 fi
 
+# Format version string
 VERSION="${MAJOR}_$(printf '%02d' $MINOR)"
-VERSION_DOT="${MAJOR}.$(printf '%02d' $MINOR)"
 echo ""
-echo -e "${GREEN}Building release version: ${VERSION_DOT}${NC}"
+echo -e "${GREEN}Building release version: ${MAJOR}.$(printf '%02d' $MINOR)${NC}"
+
+# Save new version
 echo "$MAJOR $MINOR" > "$VERSION_FILE"
 
+# Create release directory
 RELEASE_DIR="$SCRIPT_DIR/release"
 mkdir -p "$RELEASE_DIR"
-BUILD_DIR="$SCRIPT_DIR/build-release"
 
-SUCCEEDED=()
-FAILED=()
-for ENTRY in "${BUILD_MATRIX[@]}"; do
-    IFS=':' read -r BOARD PREFIX <<< "$ENTRY"
-    OUTPUT_NAME="${PREFIX}frank-castle_${VERSION}.uf2"
+# One image a board: it starts at the safe clocks and runs at 504 MHz with the
+# board's own memory speeds. HDMI on the HSTX only (M1 and Z0 have it on the
+# PIO); no DVI images: the HDMI image is DVI while the sound is not on HDMI.
+# The UKTailwind (TW) is left out: frank-sdk marks it unstable.
+CONFIGS=()
+for b in M2 NA NB FZ FN OP AF OL PB C2; do CONFIGS+=("$b hdmi"); done
+
+BUILD=build-fw/release
+BUILD_COUNT=0
+FAILED=0
+TOTAL_BUILDS=${#CONFIGS[@]}
+
+echo ""
+echo -e "${YELLOW}Building $TOTAL_BUILDS firmware variants...${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+for config in "${CONFIGS[@]}"; do
+    read -r BOARD OUT BACKEND <<< "$config"
+    BUILD_COUNT=$((BUILD_COUNT + 1))
+    EXTRA=()
+    [[ -n "$BACKEND" ]] && EXTRA=(-DFRANK_VGA_BACKEND="$BACKEND")
 
     echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo -e "${CYAN}Building: $OUTPUT_NAME${NC}"
+    echo -e "${CYAN}[$BUILD_COUNT/$TOTAL_BUILDS] $BOARD $OUT $BACKEND${NC}"
 
-    rm -rf "$BUILD_DIR"
-    mkdir "$BUILD_DIR"
-    if (cd "$BUILD_DIR" && cmake .. \
-            -DPICO_PLATFORM=rp2350 \
-            -DPICO_SDK_PATH="$PICO_SDK_PATH" \
-            -DBOARD_VARIANT="$BOARD" \
-            -DCPU_SPEED="$RELEASE_CPU_SPEED" \
-            -DPSRAM_SPEED="$RELEASE_PSRAM_SPEED" \
-            -DFLASH_SPEED="$RELEASE_FLASH_SPEED" \
-            -DUSB_HID=ON > cmake.log 2>&1) &&
-       (cd "$BUILD_DIR" && make -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" frank-castle > make.log 2>&1) &&
-       [[ -f "$BUILD_DIR/frank-castle.uf2" ]]; then
-        cp "$BUILD_DIR/frank-castle.uf2" "$RELEASE_DIR/$OUTPUT_NAME"
-        echo -e "  ${GREEN}✓ ${PREFIX%_}${NC} → release/$OUTPUT_NAME"
-        SUCCEEDED+=("$OUTPUT_NAME")
+    rm -rf "$BUILD"
+    if cmake -S . -B "$BUILD" -G Ninja -DFRANK_BOARD="$BOARD" -DFRANK_VIDEO_OUT="$OUT" \
+            "${EXTRA[@]}" -DCMAKE_BUILD_TYPE=Release > /dev/null 2>&1 && cmake --build "$BUILD" -j8 > /dev/null 2>&1; then
+        for UF2 in "$BUILD"/*_frank-castle_hdmi.uf2; do
+            NAME=$(basename "$UF2" .uf2)
+            OUTPUT_NAME="${NAME%_hdmi}_${VERSION}.uf2"
+            cp "$UF2" "$RELEASE_DIR/$OUTPUT_NAME"
+            echo -e "  ${GREEN}✓ Success${NC} → release/$OUTPUT_NAME"
+        done
     else
-        echo -e "  ${RED}✗ ${PREFIX%_}: build failed (see $BUILD_DIR/*.log)${NC}"
-        FAILED+=("$BOARD")
+        echo -e "  ${RED}✗ Build failed${NC}"
+        FAILED=$((FAILED + 1))
     fi
 done
-[[ ${#FAILED[@]} -eq 0 ]] && rm -rf "$BUILD_DIR"
+
+# Clean up
+rm -rf "$BUILD"
 
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-for FNAME in "${SUCCEEDED[@]}"; do
-    ls -la "$RELEASE_DIR/$FNAME" | awk '{printf "  %-55s (%s bytes)\n", $9, $5}'
-done
-echo -e "Version: ${CYAN}${VERSION_DOT}${NC}"
-if [[ ${#FAILED[@]} -gt 0 ]]; then
-    echo -e "${RED}${#FAILED[@]} variant(s) failed${NC}"
-    exit 1
-fi
-
-if [[ $PUBLISH -eq 1 ]]; then
-    TAG="v${VERSION_DOT}"
-    NOTES="$RELEASE_DIR/notes_${VERSION}.md"
-    cat > "$NOTES" <<NOTES_EOF
-Castlevania: Symphony of the Night for the FRANK / Murmulator M2 (RP2350, 8 MB PSRAM, HDMI picture and sound, USB keyboard and gamepads).
-
-**Install**
-
-1. Hold BOOTSEL, plug the board in, and copy \`${SUCCEEDED[0]}\` to the RP2350 drive
-   (or \`picotool load -f ${SUCCEEDED[0]}\`).
-2. Copy your dump of the USA disc (SLUS-00067, BIN/CUE, MODE2/2352) into \`/castle/\` on a
-   FAT32 or exFAT card.
-3. Power the board on. F12 opens the settings (sound over HDMI or the I2S DAC, controls).
-
-No game data is included. Saves go to \`/castle/bu00/\`, the settings to \`/castle/castle.cfg\`.
-NOTES_EOF
-    git add "$VERSION_FILE"
-    git commit -m "Release ${VERSION_DOT}" -- "$VERSION_FILE" || true
-    git tag -a "$TAG" -m "frank-castle ${VERSION_DOT}"
-    git push origin HEAD "$TAG"
-    gh release create "$TAG" "${SUCCEEDED[@]/#/$RELEASE_DIR/}" --title "frank-castle ${VERSION_DOT}" --notes-file "$NOTES"
-    echo -e "${GREEN}Published ${TAG}${NC}"
-fi
+if [[ $FAILED -gt 0 ]]; then echo -e "${RED}$FAILED variant(s) failed${NC}"; exit 1; fi
+echo -e "${GREEN}Release build complete!${NC}"
+echo ""
+echo "Release files in: $RELEASE_DIR/"
+echo ""
+ls -la "$RELEASE_DIR"/*_frank-castle*_${VERSION}.uf2 2>/dev/null | awk '{print "  " $9 " (" $5 " bytes)"}'
+echo ""
+echo -e "Version: ${CYAN}${MAJOR}.$(printf '%02d' $MINOR)${NC}"

@@ -5,12 +5,11 @@
  * https://github.com/rh1tech/frank-castle
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * The game core runs the SPU emulator once per VSync (Audio_FrameFill) and
- * pushes 44.1 kHz stereo frames into a ring. One output drains it (the
- * settings choose which, at run time): the HSTX IRQ on core 1, four frames
- * for each HDMI audio packet (drivers/hdmi/hstx_data_island_queue.c), or
- * the I2S DMA IRQ on core 0 (sharing core 1 with the HSTX IRQ breaks the
- * HDMI timing). Core 1 is otherwise left to the scanout and the rasterizer.
+ * The game core runs the SPU emulator once per VSync (Audio_FrameFill), core 1
+ * between its rasterizing (Audio_Core1Poll), and both push 44.1 kHz stereo
+ * frames into the output's ring: frank-sdk's (frank_audio: the board's DAC,
+ * codec, HAT or PWM), or for HDMI the same memory drained here, four frames
+ * for each audio packet, by the HSTX IRQ on core 1.
  *
  * Psyz_SpuPullSamples() also advances the root counters, whose handlers are
  * the game's sound driver and must run on the game thread. Psyz_RcntAdd is
@@ -18,9 +17,9 @@
  * Audio_DrainRcnt() replays them on core 0 at VSync.
  */
 
-#include "audio.h"
-#include "board_config.h"
 #include "castle_audio.h"
+#include "frank/audio.h"
+#include "frank/video.h"
 #include "hstx_data_island_queue.h"
 
 #include "hardware/sync.h"
@@ -34,12 +33,12 @@ extern void Psyz_AudioUnlock(void);
 extern void Psyz_SpuPullSamples(short *out, int num_frames);
 
 #define SAMPLE_RATE 44100
-#define RING_FRAMES 4096 /* ~93 ms */
+#define RING_FRAMES FRANK_AUDIO_RING /* ~93 ms */
 #define CHUNK 8          /* frames mixed per step: short, so scanout copies never wait long */
-#define DMA_FRAMES 441   /* 10 ms per I2S DMA buffer */
 
-static uint32_t ring[RING_FRAMES]; /* packed L|R<<16 */
-static volatile uint32_t ring_wr, ring_rd;
+extern uint32_t frank_audio_ring_mem[RING_FRAMES]; /* packed L|R<<16: frank_audio's, HDMI's here */
+#define ring frank_audio_ring_mem
+static volatile uint32_t ring_wr, ring_rd;         /* HDMI's ends of it */
 volatile uint32_t audio_underruns;
 volatile uint32_t audio_chunk_max_us; /* worst mixing step (diagnostic) */
 volatile uint32_t audio_peak;         /* loudest sample mixed since the last perf log */
@@ -69,93 +68,87 @@ void Audio_DrainRcnt(void) {
 
 /* ---- Outputs ---- */
 
-/* The settings menu: volume (gain/256), a pause, the output. Paused, the
- * ring is not drained: it stays full, nothing is mixed and the sound
- * driver's ticks stand still, so the music resumes where it stopped. */
+/* The volume (gain/256) goes in as the frames are written; paused, nothing is
+ * mixed and the sound driver's ticks stand still: what is in the ring plays
+ * out, and the music resumes where it stopped. */
 static volatile uint32_t audio_gain = 256;
-static volatile bool audio_paused;
-static volatile int audio_out = AUDIO_OUT_HDMI;
+static volatile bool audio_paused = true;   /* until an output is open */
+static volatile bool on_hdmi;
+volatile uint32_t audio_hdmi_underruns;
 
 void Audio_SetGain(uint32_t gain) { audio_gain = gain > 256 ? 256 : gain; }
-void Audio_Pause(bool on) { audio_paused = on; }
-
-static void __not_in_flash_func(hdmi_source)(uint32_t frames[4]);
-
-/* Only one output drains the ring; the other plays silence. */
-void Audio_SetOutput(int out) {
-    out = out == AUDIO_OUT_I2S ? AUDIO_OUT_I2S : AUDIO_OUT_HDMI;
-    if (out == audio_out) return;
-    if (out == AUDIO_OUT_I2S) hstx_di_queue_set_audio_source(NULL); /* the HDMI IRQ stops reading */
-    __dmb();
-    audio_out = out;
-    __dmb();
-    if (out == AUDIO_OUT_HDMI) hstx_di_queue_set_audio_source(hdmi_source);
-    printf("audio: output %s\n", out == AUDIO_OUT_HDMI ? "HDMI" : "I2S");
+void Audio_Pause(bool on) {
+    /* the lock: core 1 may be in the middle of a chunk */
+    Psyz_AudioLock();
+    audio_paused = on;
+    audio_running = false;
+    Psyz_AudioUnlock();
 }
 
-int Audio_GetOutput(void) { return audio_out; }
+/* frames waiting to be played */
+static inline uint32_t __attribute__((always_inline)) level_now(void) {
+    return on_hdmi ? ring_wr - ring_rd : RING_FRAMES - frank_audio_free();
+}
+uint32_t __not_in_flash_func(Audio_Level)(void) { return level_now(); }
 
-static inline uint32_t __not_in_flash_func(scale)(uint32_t v, int32_t gain) {
-    int32_t l = ((int32_t)(int16_t)v * gain) >> 8;
-    int32_t r = ((int32_t)(int16_t)(v >> 16) * gain) >> 8;
-    return (uint16_t)l | ((uint32_t)(uint16_t)r << 16);
+static inline void __attribute__((always_inline)) ring_put(const short *s, uint32_t n) {
+    const int32_t gain = (int32_t)audio_gain;
+    uint32_t peak = audio_peak;
+    if (audio_running && !level_now()) audio_underruns++;
+    uint32_t block[CHUNK];
+    for (uint32_t at = 0; at < n;) {
+        const uint32_t k = n - at < CHUNK ? n - at : CHUNK;
+        for (uint32_t i = 0; i < k; i++) {
+            int32_t l = s[2 * (at + i)], r = s[2 * (at + i) + 1];
+            const uint32_t m = (uint32_t)(l < 0 ? -l : l) | (uint32_t)(r < 0 ? -r : r);
+            if (m > peak) peak = m;
+            if (gain < 256) l = (l * gain) >> 8, r = (r * gain) >> 8;
+            block[i] = (uint16_t)l | (uint32_t)(uint16_t)r << 16;
+        }
+        if (on_hdmi) {
+            const uint32_t wr = ring_wr;
+            for (uint32_t i = 0; i < k; i++) ring[(wr + i) & (RING_FRAMES - 1)] = block[i];
+            __dmb();
+            ring_wr = wr + k;
+        } else {
+            frank_audio_write(block, k);
+        }
+        at += k;
+    }
+    audio_peak = peak;
+    audio_running = true;
 }
 
 /* HDMI: the HSTX IRQ (core 1) takes the next audio packet's four frames.
  * It runs as fast as the HDMI clock: 44.1 kHz, from the same crystal. */
-volatile uint32_t audio_hdmi_underruns;
 static void __not_in_flash_func(hdmi_source)(uint32_t frames[4]) {
-    if (audio_paused || audio_out != AUDIO_OUT_HDMI) {
-        frames[0] = frames[1] = frames[2] = frames[3] = 0;
-        return;
-    }
-    const uint32_t rd = ring_rd, avail = ring_wr - rd;
+    const uint32_t rd = ring_rd, avail = on_hdmi ? ring_wr - rd : 0;
     const uint32_t n = avail < 4 ? avail : 4;
-    const int32_t gain = (int32_t)audio_gain;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint32_t v = ring[(rd + i) & (RING_FRAMES - 1)];
-        frames[i] = gain >= 256 ? v : scale(v, gain);
-    }
+    for (uint32_t i = 0; i < n; i++) frames[i] = ring[(rd + i) & (RING_FRAMES - 1)];
     for (uint32_t i = n; i < 4; i++) frames[i] = 0;
     if (n < 4 && audio_running) audio_hdmi_underruns++;
     __dmb();
     ring_rd = rd + n;
 }
 
-static void __not_in_flash_func(i2s_fill)(int idx, uint32_t *buf, uint32_t frames) {
-    (void)idx;
-    if (audio_paused || audio_out != AUDIO_OUT_I2S) {
-        memset(buf, 0, frames * 4);
-        return;
-    }
-    uint32_t rd = ring_rd, avail = ring_wr - rd;
-    uint32_t n = avail < frames ? avail : frames;
-    const int32_t gain = (int32_t)audio_gain;
-    if (gain >= 256) {
-        for (uint32_t i = 0; i < n; i++) buf[i] = ring[(rd + i) & (RING_FRAMES - 1)];
-    } else {
-        for (uint32_t i = 0; i < n; i++) buf[i] = scale(ring[(rd + i) & (RING_FRAMES - 1)], gain);
-    }
-    if (n < frames) {
-        memset(buf + n, 0, (frames - n) * 4);
-        if (audio_running) audio_underruns++;
-    }
-    ring_rd = rd + n;
-}
-
-void Audio_Init(void) {
-    static i2s_config_t cfg;
-    cfg.sample_freq = SAMPLE_RATE;
-    cfg.channel_count = 2;
-    cfg.data_pin = PICO_AUDIO_I2S_DATA_PIN;
-    cfg.clock_pin_base = PICO_AUDIO_I2S_CLOCK_PIN_BASE;
-    cfg.pio = pio0;
-    cfg.dma_trans_count = DMA_FRAMES;
-    cfg.volume = 0;
-    i2s_init(&cfg);
-    i2s_set_fill_callback(i2s_fill);
-    i2s_start();
-    if (audio_out == AUDIO_OUT_HDMI) hstx_di_queue_set_audio_source(hdmi_source);
+/* the output out (FRANK_AUDIO_*), or the board's where it has none of the
+ * kind; the sound is paused while it changes */
+void Audio_SetOutput(int out) {
+    static int opened = -1;
+    if (out == opened) return;
+    const bool was_paused = audio_paused && opened >= 0;
+    Audio_Pause(true);
+    on_hdmi = false;
+    if (opened < 0) hstx_di_queue_set_audio_source(hdmi_source);
+    int got = opened < 0 ? frank_audio_init((frank_audio_out_t)out, SAMPLE_RATE)
+                         : frank_audio_switch((frank_audio_out_t)out, SAMPLE_RATE);
+    if (got < 0) got = frank_audio_switch(FRANK_AUDIO_AUTO, SAMPLE_RATE);
+    if (got < 0) got = frank_audio_switch(FRANK_AUDIO_HDMI, SAMPLE_RATE);
+    ring_wr = ring_rd;   /* empty; the reader stands still while on_hdmi is false */
+    __dmb();
+    on_hdmi = got == FRANK_AUDIO_HDMI;
+    opened = out;
+    Audio_Pause(was_paused);
 }
 
 /* Game core. Mixing is spread so it never sits on the frame's critical
@@ -171,15 +164,15 @@ void Audio_Init(void) {
 static bool fill_step_n(uint32_t target, uint32_t maxn) {
     static short buf[256 * 2];
     extern volatile bool psyz_audio_ready;
-    if (!psyz_audio_ready) return false;
-    uint32_t level = ring_wr - ring_rd;
+    if (!psyz_audio_ready || audio_paused) return false;
+    uint32_t level = level_now();
     if (level >= target) return false;
     uint32_t n = target - level;
     if (n > maxn) n = maxn;
     uint32_t t0 = time_us_32();
     /* the lock also covers the ring write: core 1 mixes too (Audio_Core1Poll) */
     Psyz_AudioLock();
-    level = ring_wr - ring_rd;
+    level = level_now();
     if (level >= target) {
         Psyz_AudioUnlock();
         return false;
@@ -189,29 +182,16 @@ static bool fill_step_n(uint32_t target, uint32_t maxn) {
     audio_frame_us += time_us_32() - t0;
     audio_mix_us[0] += time_us_32() - t0;
     audio_mix_frames[0] += n;
-    uint32_t wr = ring_wr;
-    uint32_t peak = audio_peak;
-    for (uint32_t i = 0; i < n; i++) {
-        int l = buf[2 * i], r = buf[2 * i + 1];
-        uint32_t m = (uint32_t)(l < 0 ? -l : l) | (uint32_t)(r < 0 ? -r : r);
-        if (m > peak) peak = m;
-        ring[(wr + i) & (RING_FRAMES - 1)] = (uint16_t)l | ((uint32_t)(uint16_t)r << 16);
-    }
-    audio_peak = peak;
-    __dmb();
-    ring_wr = wr + n;
+    ring_put(buf, n);
     Psyz_AudioUnlock();
-    audio_running = true;
     return true;
 }
 
 bool Audio_FillStep(uint32_t target) { return fill_step_n(target, 256); }
 
-uint32_t Audio_Level(void) { return ring_wr - ring_rd; }
-
 /* VSync: emergency top-up only (the DrawSync wait normally keeps it full). */
 void Audio_FrameFill(void) {
-    if (ring_wr - ring_rd >= AUDIO_LOW) return;
+    if (level_now() >= AUDIO_LOW || audio_paused) return;
     extern void Psyz_CdPrefetch(void);
     Psyz_CdPrefetch(); /* read music sectors first: mixing must not hit the card */
     while (Audio_FillStep(AUDIO_LOW + 512)) {
@@ -233,7 +213,7 @@ bool Audio_HelpIdleFill(void) { return fill_step_n(AUDIO_HIGH, 64); }
  * seldom has to mix before it helps rasterize. Music it needs comes from
  * the read-ahead only (Psyz_CdReadAllowed). */
 bool __not_in_flash_func(Audio_Core1IdlePoll)(void) {
-    if (ring_wr - ring_rd >= AUDIO_HIGH) return false;
+    if (level_now() >= AUDIO_HIGH) return false;
     extern bool Audio_Core1Poll(void);
     return Audio_Core1Poll();
 }
@@ -243,10 +223,10 @@ bool __not_in_flash_func(Audio_Core1Poll)(void) {
     static short tmp[CHUNK * 2];
     extern volatile bool psyz_audio_ready;
     extern bool Psyz_AudioTryLock(void);
-    if (!psyz_audio_ready || RING_FRAMES - (ring_wr - ring_rd) < CHUNK) return false;
+    if (!psyz_audio_ready || audio_paused || RING_FRAMES - level_now() < CHUNK) return false;
     if (!Psyz_AudioTryLock()) return false; /* game thread is in the SPU */
     uint32_t t0 = time_us_32();
-    if (RING_FRAMES - (ring_wr - ring_rd) < CHUNK) { /* core 0 filled it meanwhile */
+    if (audio_paused || RING_FRAMES - level_now() < CHUNK) { /* core 0 filled it meanwhile */
         Psyz_AudioUnlock();
         return false;
     }
@@ -255,12 +235,7 @@ bool __not_in_flash_func(Audio_Core1Poll)(void) {
     if (dt > audio_chunk_max_us) audio_chunk_max_us = dt;
     audio_mix_us[1] += dt;
     audio_mix_frames[1] += CHUNK;
-    uint32_t wr = ring_wr;
-    for (int i = 0; i < CHUNK; i++)
-        ring[(wr + i) & (RING_FRAMES - 1)] = (uint16_t)tmp[2 * i] | ((uint32_t)(uint16_t)tmp[2 * i + 1] << 16);
-    __dmb(); /* frames visible to the I2S IRQ on core 0 before the index */
-    ring_wr = wr + CHUNK;
+    ring_put(tmp, CHUNK);
     Psyz_AudioUnlock();
-    audio_running = true;
     return true;
 }

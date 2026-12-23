@@ -1,5 +1,5 @@
 #
-# frank-castle — Castlevania: Symphony of the Night port for RP2350
+# frank-castle — Castlevania: Symphony of the Night for RP2350, on frank-sdk
 #
 # Copyright (c) 2026 Mikhail Matveev <xtreme@rh1.tech>
 # https://github.com/rh1tech/frank-castle
@@ -8,42 +8,57 @@
 # See LICENSE for the full license text.
 #
 
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.19)
 
-set(PICO_BOARD frank_m2_rp2350b CACHE STRING "Pico board type")
-set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
-set(BOARD_VARIANT "M2" CACHE STRING "Board variant (only M2 for now)")
-set(CPU_SPEED "504" CACHE STRING "CPU clock in MHz: 252, 378, 504")
-# Tuned on the dev board with the diag firmware ('r' sweeps the PSRAM read
-# delay, 'f' the flash one, at the current clock). 168 MHz is above the
-# APS6404's 133 MHz rating: it passes the full memory test here with margin
-# on both sides of the read delay window; use 133 if a board misbehaves.
-set(PSRAM_SPEED "168" CACHE STRING "PSRAM max frequency in MHz: 84, 100, 133, 168")
-set(PSRAM_RXDELAY "6" CACHE STRING "PSRAM read sampling delay override (empty: derived from the clock)")
-set(FLASH_SPEED "126" CACHE STRING "Flash chip max frequency in MHz")
-set(FLASH_RXDELAY "5" CACHE STRING "Flash read sampling delay override (empty: derived from the clock)")
-# Native USB: the keyboard/gamepad host (release builds), or with
-# -DUSB_HID=OFF a USB CDC console for development (no keyboard then; "~BOOT~"
-# reboots into BOOTSEL from either console). UART0 (GPIO0/1) is always on.
-option(USB_HID "Native USB is the keyboard/gamepad host (OFF: USB CDC console)" ON)
-set(USB_HID_ENABLED ${USB_HID})
+# The board: the frank-sdk boards with HDMI on the HSTX, 16 MB of flash (the
+# game is 14 MB) and 8 MB of PSRAM. The picture is the console's own 15 bits.
+set(CASTLE_BOARDS M2 NA NB FZ FN OP TW AF OL PB C2)
+set(FRANK_BOARD "M2" CACHE STRING "Board: ${CASTLE_BOARDS}")
+string(TOUPPER "${FRANK_BOARD}" FRANK_BOARD)
+if(NOT FRANK_BOARD IN_LIST CASTLE_BOARDS)
+    message(FATAL_ERROR "frank-castle: FRANK_BOARD must be one of ${CASTLE_BOARDS}")
+endif()
+# OP's Pico 2 socket: a 16 MB module
+set(PICO_FLASH_SIZE_BYTES 16777216 CACHE STRING "Flash size: 16 MB")
 
-if(CPU_SPEED GREATER_EQUAL 504)
-    set(CPU_VOLTAGE "VREG_VOLTAGE_1_65")
-elseif(CPU_SPEED GREATER_EQUAL 378)
-    set(CPU_VOLTAGE "VREG_VOLTAGE_1_60")
-else()
-    set(CPU_VOLTAGE "VREG_VOLTAGE_1_50")
+# frank-sdk: the submodule, or a checkout next to it while both change
+set(FRANK_SDK_PATH "${CMAKE_CURRENT_LIST_DIR}/frank-sdk" CACHE PATH "frank-sdk checkout")
+
+# The USB ports. Where the native port is the only USB host it is the
+# keyboard's and pads': no console on M2/OP/PB (their UART0 pins are a PS/2
+# port), the UART on NA/NB/TW/OL. A bench build takes -DFRANK_CONSOLE=usb (the
+# native port is then the console, PS/2 the keyboard). FN, FZ, AF have
+# the host on PIO-USB, which needs 16 KB of SRAM: no console there
+# either.
+if(NOT DEFINED FRANK_CONSOLE)
+    if(FRANK_BOARD MATCHES "^(M2|OP|PB|FN|FZ|AF)$")
+        set(FRANK_CONSOLE none CACHE STRING "Console: usb, uart or none")
+    elseif(FRANK_BOARD MATCHES "^(NA|NB|TW|OL)$")
+        set(FRANK_CONSOLE uart CACHE STRING "Console: usb, uart or none")
+    endif()
+endif()
+if(NOT DEFINED FRANK_USB_HOST AND FRANK_BOARD MATCHES "^(M2|OP|PB|NA|NB|TW|OL)$")
+    if(FRANK_CONSOLE STREQUAL "usb")
+        set(FRANK_USB_HOST none CACHE STRING "USB host: native, pio or none")
+    else()
+        set(FRANK_USB_HOST native CACHE STRING "USB host: native, pio or none")
+    endif()
 endif()
 
-set(SD_PIN_SCK 6)
-set(SD_PIN_MOSI 7)
-set(SD_PIN_MISO 4)
-set(SD_PIN_CS 5)
-set(I2S_DATA_PIN 9)
-set(I2S_CLK_PIN 10)
+include(${FRANK_SDK_PATH}/cmake/board.cmake)
 
-include(pico_sdk_import.cmake)
+set(FRANK_VIDEO_OUT "hdmi" CACHE STRING "Video output: hdmi")
+if(NOT FRANK_VIDEO_OUT STREQUAL "hdmi" OR FRANK_HDMI_BACKEND MATCHES "^(murm|pio)$")
+    message(FATAL_ERROR "frank-castle: the picture is HDMI on the HSTX only")
+endif()
+
+# The game runs at 504 MHz only. The image starts at the safe clocks,
+# 378 / 66 / 66 MHz (CPU / PSRAM / flash); 504 and the settings' memory speeds
+# (the boards' own tops) are put to work at the start (src/fw/fw_cfg.c).
+set(CPU_SPEED 378)
+set(CPU_VOLTAGE "VREG_VOLTAGE_1_50")
+
+include(${FRANK_SDK_DIR}/pico_sdk_import.cmake)
 
 project(frank-castle C CXX ASM)
 set(CMAKE_C_STANDARD 11)
@@ -61,76 +76,9 @@ else()
 endif()
 
 pico_sdk_init()
+add_subdirectory(${FRANK_SDK_PATH} frank-sdk)
 
 set(SOTN_DIR ${CMAKE_CURRENT_LIST_DIR}/third_party/sotn-decomp)
-
-# ---------------------------------------------------------------------
-# Drivers (shared with the other FRANK ports)
-# ---------------------------------------------------------------------
-add_subdirectory(drivers/fatfs)
-add_subdirectory(drivers/sdcard)
-add_subdirectory(drivers/usbhid)
-add_subdirectory(drivers/audio)
-
-add_library(drivers STATIC
-    drivers/psram_init.c
-    drivers/psram_allocator.c
-    drivers/psram_heap.c
-    drivers/dlmalloc.c
-    drivers/hdmi/psx_video.c
-    drivers/hdmi/hstx_packet.c
-    drivers/hdmi/hstx_data_island_queue.c
-)
-target_include_directories(drivers PUBLIC drivers drivers/hdmi)
-target_link_libraries(drivers PUBLIC pico_stdlib hardware_dma hardware_irq hardware_clocks hardware_gpio)
-set_source_files_properties(drivers/dlmalloc.c PROPERTIES COMPILE_DEFINITIONS
-    "ONLY_MSPACES=1;HAVE_MMAP=0;HAVE_MORECORE=0;NO_MALLOC_STATS=1;USE_LOCKS=0;ABORT_ON_ASSERT_FAILURE=0;MALLOC_FAILURE_ACTION=;LACKS_SYS_MMAN_H=1;LACKS_UNISTD_H=1;LACKS_SYS_PARAM_H=1"
-)
-target_compile_definitions(drivers PUBLIC
-    PSRAM_MAX_FREQ_MHZ=${PSRAM_SPEED}
-    $<$<BOOL:${PSRAM_RXDELAY}>:PSRAM_RXDELAY=${PSRAM_RXDELAY}>
-    PSXV_PIN_BASE=12
-)
-
-set(CASTLE_DEFINES
-    BOARD_${BOARD_VARIANT}
-    CPU_CLOCK_MHZ=${CPU_SPEED}
-    CPU_VOLTAGE=${CPU_VOLTAGE}
-    PSRAM_MAX_FREQ_MHZ=${PSRAM_SPEED}
-    $<$<BOOL:${PSRAM_RXDELAY}>:PSRAM_RXDELAY=${PSRAM_RXDELAY}>
-    FLASH_MAX_FREQ_MHZ=${FLASH_SPEED}
-    $<$<BOOL:${FLASH_RXDELAY}>:FLASH_RXDELAY=${FLASH_RXDELAY}>
-    PICO_AUDIO_I2S_DATA_PIN=${I2S_DATA_PIN}
-    PICO_AUDIO_I2S_CLOCK_PIN_BASE=${I2S_CLK_PIN}
-    CASTLE_VERSION="${CASTLE_VERSION}"
-    $<$<NOT:$<BOOL:${USB_HID_ENABLED}>>:CASTLE_USB_CONSOLE=1>
-)
-
-# Platform code shared by the diag and game firmware
-add_library(castle_platform STATIC
-    src/common/font6x8.c
-    src/common/fbcon.c
-    ${SOTN_DIR}/src/pc/cdimage.c
-    src/rp2350/platform.c
-    src/rp2350/cd_fatfs.c
-    src/rp2350/uart_buffered.c
-)
-target_include_directories(castle_platform PUBLIC src/common src/rp2350 ${SOTN_DIR}/src/pc)
-target_compile_definitions(castle_platform PUBLIC ${CASTLE_DEFINES})
-target_link_libraries(castle_platform PUBLIC
-    pico_stdlib pico_multicore hardware_clocks hardware_vreg hardware_watchdog
-    drivers fatfs sdcard usbhid audio_driver)
-
-# ---------------------------------------------------------------------
-# Phase 0: hardware bring-up firmware
-# ---------------------------------------------------------------------
-add_executable(frank-castle-diag src/diag/diag_main.c)
-target_link_libraries(frank-castle-diag castle_platform)
-target_link_options(frank-castle-diag PRIVATE -Wl,--wrap=panic)
-pico_set_linker_script(frank-castle-diag ${CMAKE_CURRENT_SOURCE_DIR}/memmap_psram.ld)
-pico_enable_stdio_usb(frank-castle-diag 0)
-pico_enable_stdio_uart(frank-castle-diag 1)
-pico_add_extra_outputs(frank-castle-diag)
 
 # ---------------------------------------------------------------------
 # The game: sotn-decomp + psyz, compiled exactly as the PC build does
@@ -196,7 +144,7 @@ endfunction()
 add_library(sotn_core OBJECT ${SOTN_CORE_SOURCES})
 sotn_target_setup(sotn_core)
 sotn_str_apply(sotn_core)
-# the decomp's main() becomes sotn_main(), called from src/rp2350/game_main.c
+# the decomp's main() becomes sotn_main(), called from src/fw/fw_main.c
 set_source_files_properties(${SOTN_DIR}/src/pc/main.c TARGET_DIRECTORY sotn_core
     PROPERTIES COMPILE_DEFINITIONS main=sotn_main)
 # the BIOS font src/pc/krom.c embeds (.incbin needs an absolute path)
@@ -235,19 +183,54 @@ endforeach()
 
 include(cmake/overlays.cmake)
 
+# frank-sdk's linker script with the game's .data/.bss in PSRAM, the overlay
+# slots after them (castle_overlays.ld, cmake/overlays.cmake: like the
+# console's, one of each kind at a time), and the SPU emulator and the
+# rasterizer in SRAM: from flash they stall on an XIP cache that the PSRAM's
+# traffic keeps thrashing.
+function(castle_linker_script target)
+    file(READ ${FRANK_SDK_DIR}/ld/memmap_frank.ld _ld)
+    function(_patch from to)
+        string(FIND "${_ld}" "${from}" _at)
+        if(_at LESS 0)
+            message(FATAL_ERROR "frank-castle: frank-sdk's ld/memmap_frank.ld no longer has: ${from}")
+        endif()
+        string(REPLACE "${from}" "${to}" _ld "${_ld}")
+        set(_ld "${_ld}" PARENT_SCOPE)
+    endfunction()
+    _patch("*libm.a:) .text*)" "*libm.a: *psyz_spu.c.o *gpu_fast.c.o) .text*)")
+    _patch("        __psram_data_start__ = .;
+" "        __psram_data_start__ = .;
+        *sotn_core.dir*(.data .data.*)
+        *psyz_core.dir*(.data .data.*)
+")
+    _patch("        __psram_bss_start__ = .;
+" "        __psram_bss_start__ = .;
+        *sotn_core.dir*(.bss .bss.* COMMON)
+        *psyz_core.dir*(.bss .bss.* COMMON)
+")
+    _patch("    .psram_heap (NOLOAD) : {" "    . = ALIGN(16);
+    INCLUDE \"castle_overlays.ld\"
+
+    .psram_heap (NOLOAD) : {")
+    set(_out ${CMAKE_CURRENT_BINARY_DIR}/${target}_memmap.ld)
+    file(WRITE ${_out} "${_ld}")
+    pico_set_linker_script(${target} ${_out})
+    target_link_options(${target} PRIVATE -Wl,-L${CMAKE_BINARY_DIR})
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
+        ${FRANK_SDK_DIR}/ld/memmap_frank.ld ${CMAKE_BINARY_DIR}/castle_overlays.ld)
+endfunction()
+
 add_executable(frank-castle
-    src/rp2350/game_main.c
-    src/rp2350/shell.c
-    src/rp2350/settings.c
-    src/rp2350/ui_gfx.c
-    src/common/ui_font.c
+    src/fw/fw_cfg.c src/fw/fw_input.c src/fw/fw_main.c src/fw/fw_ui.c src/fw/ui_hal_pico.c
+    src/fw/cd_fatfs.c src/fw/fs_syscalls.c
+    src/ui/fonts.c src/ui/gfx.c src/ui/ingame.c src/ui/page.c src/ui/palette.c src/ui/settings_ui.c src/ui/theme.c
+    src/ui/ui_core.c src/ui/castlelogo.c src/ui/welcome.c
     src/psyz_rp2350/gpu_fast.c
     src/psyz_rp2350/video.c
     src/psyz_rp2350/audio.c
     src/psyz_rp2350/platform.c
     src/psyz_rp2350/module_static.c
-    src/rp2350/profiler.c
-    src/rp2350/fs_syscalls.c
     ${CMAKE_BINARY_DIR}/castle_modules.c
     $<TARGET_OBJECTS:sotn_core>
     $<TARGET_OBJECTS:psyz_core>
@@ -258,42 +241,45 @@ add_executable(frank-castle
 set_source_files_properties(
     src/psyz_rp2350/gpu_fast.c src/psyz_rp2350/video.c src/psyz_rp2350/audio.c
     PROPERTIES COMPILE_OPTIONS "-fno-tree-loop-distribute-patterns")
-
 target_include_directories(frank-castle PRIVATE
-    ${SOTN_INCLUDES}
-    ${SOTN_DIR}/tools/psyz/psyz/src
-    ${SOTN_DIR}/src/pc
-    src/psyz_rp2350
-)
-set(CASTLE_PROFILE "0" CACHE STRING "Sample PCs and dump them on the UART: 0 off, 1 core 0, 2 core 1")
-if(NOT CASTLE_PROFILE STREQUAL "0" AND NOT CASTLE_PROFILE STREQUAL "OFF")
-    target_compile_definitions(frank-castle PRIVATE CASTLE_PROFILE=${CASTLE_PROFILE})
-endif()
+    ${SOTN_INCLUDES} ${SOTN_DIR}/tools/psyz/psyz/src ${SOTN_DIR}/src/pc
+    src/psyz_rp2350 src/fw src src/ui src/ui/fonts)
 set(CASTLE_ARGS "" CACHE STRING "Default extra game arguments, e.g. --stage nz0 (/castle/args.txt overrides)")
-target_compile_definitions(frank-castle PRIVATE ${SOTN_DEFINES} CASTLE_ARGS="${CASTLE_ARGS}")
-# SRAM's heap is small: a failed malloc must return NULL so castle_malloc
-# falls back to the PSRAM heap (the SDK's default is to panic)
-target_compile_definitions(frank-castle PRIVATE PICO_MALLOC_PANIC=0)
+# the game's own files are compiled with its types; so are the port's
+set_source_files_properties(
+    src/psyz_rp2350/gpu_fast.c src/psyz_rp2350/video.c src/psyz_rp2350/audio.c src/psyz_rp2350/platform.c
+    src/psyz_rp2350/module_static.c src/fw/fw_main.c src/fw/fw_input.c ${CMAKE_BINARY_DIR}/castle_modules.c
+    PROPERTIES COMPILE_DEFINITIONS "VERSION_PC;PERMUTER;NON_MATCHING;HARD_LINK;_internal_version_us;__psyz;PLATFORM_RP2350=1")
+target_compile_definitions(frank-castle PRIVATE
+    CASTLE_ARGS="${CASTLE_ARGS}"
+    CASTLE_BENCH=$<STREQUAL:${FRANK_CONSOLE},usb>
+    FRANK_VERSION="${CASTLE_VERSION}"
+    PICO_MALLOC_PANIC=0
+    PICO_CORE1_STACK_SIZE=0
+    FRANK_CPU_MHZ=${CPU_SPEED}
+    FRANK_VREG=${CPU_VOLTAGE}
+    FRANK_PSRAM_MHZ=66
+    FRANK_FLASH_MHZ=66
+    FRANK_VIDEO_CRT=0
+    FRANK_VIDEO_MAX_W=640
+    PSXV_MAX_W=640
+    # small blocks in SRAM, whole files and buffers in PSRAM
+    FRANK_SRAM_SMALL=4095
+    # the mixer's ring, ~93 ms; HDMI's packets read the same memory (audio.c)
+    FRANK_AUDIO_RING=4096
+    FRANK_HDMI_AUDIO_RING=4
+    # core 1 rasterizes and mixes the SPU from inside its work loop
+    FRANK_CORE1_STACK=6144)
 target_compile_options(frank-castle PRIVATE -fno-short-enums -funsigned-char
     $<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types>)
-target_link_libraries(frank-castle castle_platform hardware_dma hardware_xip_cache pico_multicore pico_sync)
-pico_set_linker_script(frank-castle ${CMAKE_CURRENT_SOURCE_DIR}/memmap_castle.ld)
+target_link_libraries(frank-castle pico_stdlib pico_multicore pico_sync hardware_clocks hardware_dma hardware_vreg
+    hardware_watchdog hardware_xip_cache frank_video frank_audio frank_storage frank_input)
 target_link_options(frank-castle PRIVATE
-    -Wl,-L${CMAKE_BINARY_DIR}
     -Wl,--no-enum-size-warning
-    -Wl,--wrap=panic
+    -Wl,--wrap=frank_reboot_clean
     -Wl,--wrap=Psyz_RcntAdd
-    -Wl,--wrap=DrawSync
-    -Wl,--print-memory-usage
-)
-set_property(TARGET frank-castle APPEND PROPERTY LINK_DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/memmap_castle.ld ${CMAKE_BINARY_DIR}/castle_overlays.ld)
-if(USB_HID_ENABLED)
-    pico_enable_stdio_usb(frank-castle 0)
-else()
-    pico_enable_stdio_usb(frank-castle 1)
-    # printf must never wait for a terminal that is not reading
-    target_compile_definitions(frank-castle PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=0)
-endif()
-pico_enable_stdio_uart(frank-castle 1)
-pico_add_extra_outputs(frank-castle)
+    -Wl,--wrap=DrawSync)
+frank_firmware(frank-castle NAME frank-castle_hdmi)
+castle_linker_script(frank-castle)
+
+message(STATUS "frank-castle ${CASTLE_VERSION} for ${FRANK_BOARD}: console ${FRANK_CONSOLE}, USB host ${FRANK_USB_HOST}")

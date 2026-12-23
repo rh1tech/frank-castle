@@ -2,3 +2,6 @@
 	path = third_party/sotn-decomp
 	url = https://github.com/rh1tech/sotn-decomp.git
 	branch = rp2350
+[submodule "frank-sdk"]
+	path = frank-sdk
+	url = https://github.com/rh1tech/frank-sdk.git

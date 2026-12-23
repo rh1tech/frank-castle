@@ -275,6 +275,7 @@ set(SOTN_OVERLAYS
     rbo1
     bo7
     bo0
+    mar
     rcen
     rchi
     rbo0
@@ -1825,6 +1826,47 @@ set(SOTN_OVL_bo0_SOURCES
     src/boss/bo0/gen/mips2c_pc.c
 )
 set(SOTN_OVL_bo0_DEFS
+)
+
+set(SOTN_OVL_mar_SOURCES
+    src/pc/bosses/boss_mar.c
+    src/boss/mar/CA94.c
+    src/boss/mar/background_block_init.c
+    src/boss/mar/clock_room.c
+    src/boss/mar/collision.c
+    src/boss/mar/create_entity.c
+    src/boss/mar/cutscene.c
+    src/boss/mar/cutscene_data.c
+    src/boss/mar/d_prize_drops.c
+    src/boss/mar/e_breakable.c
+    src/boss/mar/e_collect.c
+    src/boss/mar/e_init.c
+    src/boss/mar/e_life_up.c
+    src/boss/mar/e_lock_camera.c
+    src/boss/mar/e_misc.c
+    src/boss/mar/e_particles.c
+    src/boss/mar/e_red_door.c
+    src/boss/mar/e_red_door_tiles.c
+    src/boss/mar/e_room_bg.c
+    src/boss/mar/e_room_fg.c
+    src/boss/mar/e_stage_name.c
+    src/boss/mar/gen/e_laydef.c
+    src/boss/mar/gen/e_layout.c
+    src/boss/mar/gen/rooms.c
+    src/boss/mar/gen/sprites.c
+    src/boss/mar/graphics_banks.c
+    src/boss/mar/header.c
+    src/boss/mar/layers.c
+    src/boss/mar/palette_def.c
+    src/boss/mar/popup.c
+    src/boss/mar/prim_helpers.c
+    src/boss/mar/sprite_banks.c
+    src/boss/mar/st_common.c
+    src/boss/mar/st_update.c
+    src/boss/mar/stage_data.c
+    src/boss/mar/unk.c
+)
+set(SOTN_OVL_mar_DEFS
 )
 
 set(SOTN_OVL_rcen_SOURCES

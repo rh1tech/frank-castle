@@ -56,66 +56,27 @@ void psyz_log(unsigned int level, const char *file, unsigned int line, const cha
 extern void *malloc(size_t);
 extern void *realloc(void *, size_t);
 extern void free(void *);
-extern void *psram_malloc(size_t size);
-extern void *psram_realloc(void *ptr, size_t size);
-extern void psram_free(void *ptr);
 
-#define PSRAM_ALLOC_MIN 4096
-
-static inline bool in_psram(const void *p) {
-    uintptr_t a = (uintptr_t)p;
-    return a >= 0x11000000u && a < 0x11800000u;
-}
-
+/* frank-sdk's heap: up to FRANK_SRAM_SMALL bytes from SRAM, the rest from PSRAM */
 void *castle_malloc(size_t n) {
-    void *p = NULL;
-    if (n < PSRAM_ALLOC_MIN) p = malloc(n);
-    if (!p) p = psram_malloc(n);
+    void *p = malloc(n);
     if (!p) printf("castle_malloc(%u) failed\n", (unsigned)n);
     return p;
 }
-
 void *castle_calloc(size_t n, size_t sz) {
     void *p = castle_malloc(n * sz);
     if (p) memset(p, 0, n * sz);
     return p;
 }
-
-void castle_free(void *p) {
-    if (!p) return;
-    if (in_psram(p))
-        psram_free(p);
-    else
-        free(p);
-}
-
-void *castle_realloc(void *p, size_t n) {
-    if (!p) return castle_malloc(n);
-    if (in_psram(p)) return psram_realloc(p, n);
-    void *q = n < PSRAM_ALLOC_MIN ? realloc(p, n) : NULL;
-    if (q) return q;
-    q = psram_malloc(n);
-    if (q) {
-        memcpy(q, p, n); /* old block is at least as large or smaller: copy n */
-        free(p);
-    }
-    return q;
-}
+void castle_free(void *p) { free(p); }
+void *castle_realloc(void *p, size_t n) { return p ? realloc(p, n) : castle_malloc(n); }
 
 /* ------------------------------------------------------------------ */
 /* Lifecycle                                                           */
 /* ------------------------------------------------------------------ */
 
-extern void PsxVideo_Init(void);
-static bool is_init;
-
-bool InitPlatform(void) {
-    if (is_init) return true;
-    PsxVideo_Init();
-    is_init = true;
-    return true;
-}
-
+/* everything is up before the game starts (src/fw/fw_main.c) */
+bool InitPlatform(void) { return true; }
 void ResetPlatform(void) {}
 
 /* ------------------------------------------------------------------ */
@@ -175,68 +136,16 @@ int Psyz_AudioInit(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Pads: USB keyboard -> PS1 digital pad on port 1                     */
+/* Pads: a PS1 digital pad on port 1                                    */
 /* ------------------------------------------------------------------ */
 
-/* Keyboard and gamepads come from the bindings (src/rp2350/settings.c). */
+/* The keyboard, the gamepads and the console: src/fw/fw_input.c */
 extern uint32_t Input_PadBits(void);
-
-/* Debug UART input: every received byte presses a button for UART_HOLD
- * frames; sending it again keeps it held (tools/uart.py drives this). */
-#define UART_HOLD 6
-static uint8_t uart_hold[16];
-static const struct {
-    char c;
-    uint8_t bit;
-} uart_map[] = {
-    {'w', 12}, {'s', 14}, {'a', 15}, {'d', 13}, /* d-pad */
-    {'x', 6},  {'z', 7},  {'c', 5},  {'v', 4},  /* cross square circle triangle */
-    {'q', 2},  {'e', 3},  {'1', 0},  {'3', 1},  /* L1 R1 L2 R2 */
-    {'\r', 11}, {'\n', 11}, {'p', 11},          /* start */
-    {' ', 8},  {'o', 8},                         /* select */
-};
-
-/* "~C pad BITS FRAMES~" (tools/castle_cmd.py): hold exactly these pad bits
- * for that many frames */
-static unsigned pad_cmd_bits, pad_cmd_frames;
-void platform_pad_hold(unsigned bits, unsigned frames) {
-    pad_cmd_bits = bits;
-    pad_cmd_frames = frames;
-}
-
-extern volatile bool platform_uart_scripted;
-
-unsigned Platform_UartPadBits(void) {
-    int ch;
-    static bool in_tilde; /* "~...~" is a command, not key presses */
-    extern void platform_uart_cmd(int ch);
-    while ((ch = getchar_timeout_us(0)) >= 0) {
-        platform_uart_cmd(ch);
-        if (ch == '~') in_tilde = !in_tilde;
-        /* once a script talks in "~C ...~" commands, letters are never
-         * keys: a "~" lost on the wire would otherwise turn command text
-         * ("pad" = Start, Left, Right) into presses */
-        if (in_tilde || ch == '~' || platform_uart_scripted) continue;
-        for (unsigned i = 0; i < sizeof(uart_map) / sizeof(uart_map[0]); i++)
-            if (uart_map[i].c == (char)ch) uart_hold[uart_map[i].bit] = UART_HOLD;
-    }
-    unsigned bits = 0;
-    if (pad_cmd_frames) {
-        pad_cmd_frames--;
-        bits = pad_cmd_bits;
-    }
-    for (int b = 0; b < 16; b++)
-        if (uart_hold[b]) {
-            uart_hold[b]--;
-            bits |= 1u << b;
-        }
-    return bits;
-}
 
 void MyPadInit(int mode) { (void)mode; }
 
 void Psyz_PadsPoll(void) {
-    unsigned pressed = Platform_UartPadBits() | Input_PadBits();
+    const unsigned pressed = Input_PadBits();
 
     char frame[PSYZ_PAD_BUF_LEN];
     memset(frame, 0, sizeof(frame));

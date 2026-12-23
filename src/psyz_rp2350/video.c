@@ -9,9 +9,14 @@
  * show (GP1 display area + display mode). Scanout reads that rectangle
  * straight from the VRAM model in PSRAM: for every source row a DMA copies the
  * pixels into an SRAM line buffer one row ahead of the beam, and the HSTX
- * line callback only hands that buffer over. 256/320/368-wide modes are
+ * line callback only hands that buffer over (or a copy: scan lines, the frame
+ * counter). 256/320/368-wide modes are
  * pixel-doubled to 640 by the HSTX DMA; 512/640-wide modes are shown 1:1.
  * Display parameters are latched at vblank, so a frame never tears.
+ *
+ * The firmware's menus are a 640x480 screen of palette pixels in PSRAM, put
+ * through the same ring: a row lands at the tail of its slot and is turned
+ * into 15 bits in place.
  */
 
 #include <psyz.h>
@@ -19,19 +24,24 @@
 #include "draw.h"
 #include "vram_pitch.h"
 #include "psx_video.h"
+#include "castle_video.h"
+#include "font_digits.h"
+#include "frank/platform.h"
 
 #include "pico/stdlib.h"
 #include "hardware/dma.h"
+#include "hardware/sync.h"
 #include "hardware/structs/xip_aux.h"
 #include "hardware/structs/xip_ctrl.h"
 #include "hardware/xip_cache.h"
 
 #include <stdio.h>
-#include <stdio.h>
 #include <string.h>
 
 #define VRAM_W 1024
 #define VRAM_H 512
+#define OUT_W 640
+#define OUT_H 480
 
 extern u16 g_PsxVram[VRAM_PITCH * VRAM_H];
 #define vram g_PsxVram
@@ -52,17 +62,16 @@ static volatile int frame_pad;       /* black pixels before the copied ones */
  * the tail of its ring slot and is widened in place, nearest neighbour.
  * Safe in place: output pixel j reads tail pixel xmap[j] >= j. */
 static volatile bool frame_expand;
-static uint16_t xmap[PSXV_OUT_W];
+static uint16_t xmap[OUT_W];
 /* when the frame is held in an SRAM framebuffer slot (gpu_fast.c) */
 static const u16 *volatile frame_sram;
-/* where the PSRAM rows come from: VRAM, or a firmware screen */
-static const u16 *volatile frame_base = g_PsxVram;
-static volatile int frame_pitch = VRAM_PITCH;
-/* A screen of the firmware's own (shell.c: welcome, errors, settings):
- * 320 or 640 x 240 BGR555 in PSRAM, shown instead of the game while set.
- * Latched at vblank like any display change, so flipping between two such
- * buffers never shows a half-drawn one. */
-static volatile uintptr_t overlay_fb; /* the buffer | 1 when 640 wide: one store */
+/* The menus' screen (src/ui), shown instead of the game while set. Latched at
+ * vblank like any display change. */
+static const uint8_t *volatile ui_fb;
+static const uint8_t *volatile frame_ui;     /* latched */
+static volatile int frame_rows = OUT_H / 2;
+static uint16_t ui_pal[2][256] __attribute__((aligned(4)));
+static volatile int ui_pal_front, ui_pal_pending = -1;
 /* black, from SRAM, whatever VRAM holds (Video_HoldBlack) */
 static volatile bool hold_black;
 volatile uint32_t scan_sram, scan_psram; /* latches by source (diagnostic) */
@@ -74,8 +83,8 @@ static volatile int frame_sram_stride, frame_sram_r0, frame_sram_r1;
  * read stalled behind the game's own traffic would also stall the HSTX
  * channel and break HDMI timing. The HSTX IRQ only touches SRAM. */
 #define NBUF 14
-static uint16_t line_buf[NBUF][PSXV_OUT_W] __attribute__((aligned(4)));
-static uint16_t black_line[PSXV_OUT_W] __attribute__((aligned(4)));
+static uint16_t line_buf[NBUF][OUT_W] __attribute__((aligned(4)));
+static uint16_t black_line[OUT_W / 2] __attribute__((aligned(4)));
 static volatile uint32_t vblank_count;
 volatile uint32_t psxv_late_by[8];
 volatile uint32_t psxv_late_band[8]; /* late rows by 32-row band (perf log) */
@@ -139,26 +148,25 @@ bool __attribute__((weak)) Psyz_DisplayOrigin(int *x, int *y) {
 static volatile int game_disp_x, game_disp_y;
 static volatile bool game_disp_valid;
 
+static void stream_drop(void);
 static void __not_in_flash_func(latch_frame)(void) {
-    const uintptr_t ovw = overlay_fb;
-    const u16 *ov = (const u16 *)(ovw & ~(uintptr_t)1);
-    const int ov_w = (ovw & 1) ? 640 : 320;
-    int w = ov ? ov_w : disp_w;
+    const uint8_t *ui = ui_fb;
+    frame_ui = ui;
+    frame_rows = ui ? OUT_H : OUT_H / 2;
+    int w = ui ? OUT_W : disp_w;
     int ox = disp_x, oy = disp_y;
     if (game_disp_valid) {
         ox = game_disp_x;
         oy = game_disp_y;
     }
-    if (ov) ox = oy = 0;
-    frame_base = ov ? ov : vram;
-    frame_pitch = ov ? ov_w : VRAM_PITCH;
-    frame_on = ov ? true : disp_on && !hold_black;
+    if (ui) ox = oy = 0;
+    frame_on = ui ? true : disp_on && !hold_black;
     frame_x = ox & (VRAM_W - 1);
     frame_y = oy & (VRAM_H - 1);
     frame_w = w;
     frame_expand = w == 368 || w == 384;
     frame_native = w >= 512 || frame_expand;
-    int out = frame_native ? PSXV_OUT_W : PSXV_OUT_W / 2;
+    int out = frame_native ? OUT_W : OUT_W / 2;
     frame_copy_px = w > out ? out : w;
     frame_src_x = frame_x + (w > out ? (w - out) / 2 : 0);
     if (frame_src_x + frame_copy_px > VRAM_W) frame_copy_px = VRAM_W - frame_src_x;
@@ -166,11 +174,15 @@ static void __not_in_flash_func(latch_frame)(void) {
     static int xmap_w;
     if (frame_expand && xmap_w != frame_copy_px) {
         xmap_w = frame_copy_px;
-        for (int j = 0; j < PSXV_OUT_W; j++) xmap[j] = (uint16_t)(frame_pad + j * xmap_w / PSXV_OUT_W);
+        for (int j = 0; j < OUT_W; j++) xmap[j] = (uint16_t)(frame_pad + j * xmap_w / OUT_W);
     }
     /* ring rows keep black borders: clear them whenever the geometry changes */
     static int last_pad = -1, last_px = -1;
-    if (frame_pad != last_pad || frame_copy_px != last_px) {
+    static bool was_ui;      /* its rows fill the slots, borders and all */
+    const bool left_ui = was_ui && !ui;
+    was_ui = ui != NULL;
+    if (left_ui) stream_drop();   /* one of them on its way would land after the clearing */
+    if (frame_pad != last_pad || frame_copy_px != last_px || left_ui) {
         uint32_t *p = (uint32_t *)line_buf;
         for (unsigned i = 0; i < sizeof(line_buf) / 4; i++) p[i] = 0;
         last_pad = frame_pad;
@@ -180,7 +192,7 @@ static void __not_in_flash_func(latch_frame)(void) {
     const u16 *base;
     int stride, r0, r1;
     extern volatile uint32_t scan_sram, scan_psram;
-    if (!ov && Gpu_ScanoutSource(frame_x, frame_y, &base, &stride, &r0, &r1)) {
+    if (!ui && Gpu_ScanoutSource(frame_x, frame_y, &base, &stride, &r0, &r1)) {
         scan_sram++;
         frame_sram = frame_w == 256 ? base : NULL; /* picture + right margin (PSXV_LINE_DOUBLE_LM) */
         frame_sram_stride = stride;
@@ -194,6 +206,7 @@ static void __not_in_flash_func(latch_frame)(void) {
 
 static void __not_in_flash_func(on_vsync)(void) {
     vblank_count++;
+    if (ui_pal_pending >= 0) ui_pal_front = ui_pal_pending, ui_pal_pending = -1;
     latch_request = false;
     latch_frame();
     beam_row = -1;
@@ -201,14 +214,60 @@ static void __not_in_flash_func(on_vsync)(void) {
     frame_seq++;
 }
 
+/* ---- over the picture: scan lines and the frame counter ---- */
+
+static volatile int dark = 16;               /* a doubled row's second line, in sixteenths */
+static volatile int fps_w;                   /* the counter's width in pixels, 0: none */
+static uint32_t fps_bits[FPS_FONT_H];        /* "60": two digits, the leftmost pixel in bit 31 */
+#define NOVER 2                              /* the DMA reads a line up to two after the callback */
+static uint32_t over_buf[NOVER][OUT_W / 2] __attribute__((section(".scratch_x.over_buf")));   /* its free half */
+
+void Video_SetScanlines(int strength) { dark = 16 - strength * 14 / 10; }
+
+/* `src` through the scan lines and the counter, into a buffer of ours. n
+ * pixels, the picture's right edge at `right`; `wide`: a pixel per output
+ * pixel, so the digits are two wide */
+static const uint16_t *__not_in_flash_func(overlay)(const uint16_t *src, uint32_t out_line, int n, int right, bool wide) {
+    static uint32_t next;
+    uint32_t *dst = over_buf[next];
+    next = (next + 1) % NOVER;
+    const uint32_t *s = (const uint32_t *)src;
+    const uint32_t k = out_line & 1 ? (uint32_t)dark : 16;
+    if (k == 16) {
+        for (int i = 0; i < n / 2; i++) dst[i] = s[i];
+    } else {
+        for (int i = 0; i < n / 2; i++) {
+            const uint32_t c = s[i];
+            dst[i] = ((c & 0x001F001Fu) * k >> 4 & 0x001F001Fu) | ((c >> 5 & 0x001F001Fu) * k >> 4 & 0x001F001Fu) << 5 |
+                     ((c >> 10 & 0x001F001Fu) * k >> 4 & 0x001F001Fu) << 10;
+        }
+    }
+    const int row = (int)(out_line >> 1) - FPS_Y, w = fps_w;
+    if (w && row >= 0 && row <= FPS_FONT_H) {
+        uint16_t *d = (uint16_t *)dst;
+        const uint32_t ink = row < FPS_FONT_H ? fps_bits[row] : 0, shade = row ? fps_bits[row - 1] >> 1 : 0;
+        const int z = wide ? 2 : 1, x0 = right - (w + 4) * z;
+        for (int x = 0; x <= w; x++) {
+            const uint32_t b = 0x80000000u >> x;
+            if (!((ink | shade) & b)) continue;
+            const uint16_t c = ink & b ? 0x7FFF : 0;
+            d[x0 + x * z] = c;
+            if (wide) d[x0 + x * z + 1] = c;
+        }
+    }
+    return (const uint16_t *)dst;
+}
+
 static void __not_in_flash_func(on_line)(uint32_t out_line, psxv_line_t *line) {
     if (!frame_on) {
         line->pixels = black_line;
-        line->mode = PSXV_LINE_NATIVE;
+        line->mode = PSXV_LINE_DOUBLE;
         return;
     }
-    int row = (int)(out_line >> 1);
+    const bool ui = frame_ui != NULL;
+    int row = (int)(ui ? out_line : out_line >> 1);
     beam_row = row;
+    const bool over = !ui && ((dark != 16 && (out_line & 1)) || (fps_w && (uint32_t)(row - FPS_Y) <= FPS_FONT_H));
     line->mode = frame_native ? PSXV_LINE_NATIVE : PSXV_LINE_DOUBLE;
     const u16 *sram = frame_sram;
     if (sram && row >= frame_sram_r0 && row < frame_sram_r1) {
@@ -216,78 +275,109 @@ static void __not_in_flash_func(on_line)(uint32_t out_line, psxv_line_t *line) {
          * hold the picture and the right margin; the HSTX sends the left one */
         line->pixels = sram + row * frame_sram_stride;
         line->mode = PSXV_LINE_DOUBLE_LM;
+        if (over) line->pixels = overlay(line->pixels, out_line, (OUT_W - PSXV_LM_OUT) / 2, 256, false);
         return;
     }
     if (row >= fill_row) { /* shows whatever the slot held */
         extern volatile uint8_t gpu_c1_state;
         psxv_late_rows++;
         psxv_late_by[gpu_c1_state & 7]++;
-        psxv_late_band[(row >> 5) & 7]++;
+        psxv_late_band[(row >> 6) & 7]++;
     }
     line->pixels = line_buf[row % NBUF];
+    if (over) line->pixels = overlay(line->pixels, out_line, frame_native ? OUT_W : OUT_W / 2, frame_native ? OUT_W : (OUT_W / 2 + frame_w) / 2, frame_native);
 }
 
-/* Core 0: show `fb` (`width` 320 or 640, x 240) from the next vblank on,
- * NULL: the game again. Returns once the scanout has taken it, so the
- * caller may then reuse the buffer that was shown before. */
-void Video_SetOverlay(const uint16_t *fb, int width) {
-    overlay_fb = fb ? (uintptr_t)fb | (width == 640) : 0;
+/* Core 0: the menus' screen from the next vblank on, NULL: the game again.
+ * Returns once the scanout has taken it. */
+void Video_SetUi(const uint8_t *fb) {
+    if (ui_fb == fb) return;
+    ui_fb = fb;
     latch_request = true;
-    uint32_t v = vblank_count;
-    absolute_time_t end = make_timeout_time_ms(50);
-    while (vblank_count == v && !time_reached(end)) tight_loop_contents();
+    Video_WaitVblank();
 }
 
-/* Core 0, between bursts of PSRAM writes (the firmware's own screens,
- * drawn while one of them is scanned out of PSRAM): back-to-back PSRAM
- * accesses starve core 1's row fetches, and the ring then shows rows from
- * NBUF lines before (bands shifted down). Wait while the ring's lead over
- * the beam is short. */
+/* Core 0, between rows drawn in the menus: back-to-back PSRAM accesses starve
+ * core 1's row fetches. Wait while the ring's lead over the beam is short. */
 void Video_PsramPace(void) {
     const uint32_t t0 = time_us_32();
-    for (;;) {
-        const int beam = beam_row, fill = fill_row;
-        if (beam < 0 || fill >= PSXV_OUT_H / 2 || frame_sram || fill - beam >= NBUF - 6) return; /* FILL_AHEAD - 3 */
-        if (time_us_32() - t0 > 400) return; /* never hang the caller */
+    while (frame_ui && beam_row >= 0 && fill_row < frame_rows && fill_row - beam_row < NBUF - 6 && time_us_32() - t0 < 400)
         tight_loop_contents();
-    }
 }
 
-/* Core 0, the game paused: what is on screen now (the game's frame, or a
- * firmware screen) into `dst`, 640x240 BGR555 as the HDMI shows it, dimmed
- * to 3/8 (the settings window's backdrop). */
-void Video_GrabFrame(uint16_t *dst) {
-    const u16 *base = frame_base, *sram = frame_sram;
-    const int pitch = frame_pitch, w = frame_w, x0 = frame_x, y0 = frame_y;
-    const int r0 = frame_sram_r0, r1 = frame_sram_r1, stride = frame_sram_stride;
-    /* output columns of the picture: doubled up to 320 wide, stretched at
-     * 368/384, 1:1 from 512 */
-    const int out_w = w <= 320 ? 2 * w : (w == 368 || w == 384) ? PSXV_OUT_W : w > PSXV_OUT_W ? PSXV_OUT_W : w;
-    const int pad = (PSXV_OUT_W - out_w) / 2;
-    for (int y = 0; y < 240; y++) {
-        uint16_t *d = dst + y * PSXV_OUT_W;
-        if (!frame_on) {
-            memset(d, 0, PSXV_OUT_W * 2);
-            continue;
-        }
-        /* the SRAM framebuffer holds a 256-wide picture from column 0 */
-        const bool in_sram = sram && y >= r0 && y < r1;
-        const u16 *row = in_sram ? sram + y * stride : base + ((y0 + y) & (VRAM_H - 1)) * pitch;
-        for (int x = 0; x < PSXV_OUT_W; x++) {
-            const int ox = x - pad;
-            uint16_t p = 0;
-            if (ox >= 0 && ox < out_w) {
-                const int sx = ox * w / out_w;
-                p = in_sram ? row[sx] : row[(x0 + sx) & (VRAM_W - 1)];
-                p = (uint16_t)(((p >> 1) & 0x3DEF) - ((p >> 3) & 0x0C63));
+bool Video_WaitVblank(void) {
+    const uint32_t v = vblank_count;
+    const absolute_time_t end = make_timeout_time_ms(50);
+    while (vblank_count == v && !time_reached(end)) tight_loop_contents();
+    return vblank_count != v;
+}
+
+void Video_SetUiPalette(const uint32_t *rgb) {
+    const absolute_time_t until = make_timeout_time_ms(50);
+    while (ui_pal_pending >= 0 && !time_reached(until)) tight_loop_contents();
+    const int n = ui_pal_front ^ 1;
+    for (int i = 0; i < 256; i++)
+        ui_pal[n][i] = (uint16_t)((rgb[i] >> 19 & 31) | (rgb[i] >> 11 & 31) << 5 | (rgb[i] >> 3 & 31) << 10);
+    __dmb();
+    ui_pal_pending = n;
+}
+
+/* Core 0, the game paused: its frame as 320x240 palette pixels (the paused
+ * menu's backdrop). The colours by 4 bits a channel, the 255 most seen kept;
+ * the others get the nearest. */
+void Video_Shot(uint8_t *shot, uint8_t (*rgb)[3]) {
+    uint16_t row16[320];
+    static uint16_t count[4096] __attribute__((section(".psram_bss.shot")));
+    static uint32_t sum[4096][3] __attribute__((section(".psram_bss.shot")));
+    static uint8_t index[4096] __attribute__((section(".psram_bss.shot")));
+    memset(count, 0, sizeof count);
+    memset(sum, 0, sizeof sum);
+    memset(rgb, 0, 256 * 3);
+    const int w = frame_w, pw = w == 512 ? 256 : w > 320 ? 320 : w, pad = (320 - pw) / 2;
+    uint8_t kept[256][3];
+    int n = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < 240; y++) {
+            const bool in_sram = frame_sram && y >= frame_sram_r0 && y < frame_sram_r1;
+            const u16 *src = in_sram ? frame_sram + y * frame_sram_stride : vram + ((frame_y + y) & (VRAM_H - 1)) * VRAM_PITCH;
+            for (int x = 0; x < 320; x++) {
+                const int px = x - pad;
+                if (px < 0 || px >= pw || !disp_on) {
+                    row16[x] = 0;
+                } else {
+                    const int sx = px * w / pw;
+                    row16[x] = in_sram ? src[sx] : src[(frame_x + sx) & (VRAM_W - 1)];
+                }
             }
-            d[x] = p;
+            for (int x = 0; x < 320; x++) {
+                const unsigned c = row16[x], red = c & 31, g = c >> 5 & 31, b = c >> 10 & 31;
+                const unsigned cell = (red >> 1) << 8 | (g >> 1) << 4 | b >> 1;
+                if (pass) shot[y * 320 + x] = index[cell];
+                else if (count[cell] < 65535) count[cell]++, sum[cell][0] += red, sum[cell][1] += g, sum[cell][2] += b;
+            }
+        }
+        if (pass) break;
+        memset(index, 0, sizeof index);
+        for (unsigned limit = 32768; limit && n < 256; limit /= 2)   /* the most seen first, by halves */
+            for (int k = 0; k < 4096 && n < 256; k++) {
+                if (count[k] < limit || index[k]) continue;
+                for (int i = 0; i < 3; i++) kept[n][i] = rgb[n][i] = (uint8_t)(sum[k][i] * 255 / (31 * count[k]));
+                index[k] = (uint8_t)n++;
+            }
+        for (int k = 0; k < 4096; k++) {
+            if (!count[k] || index[k]) continue;
+            int best = 1 << 30;
+            for (int i = 1; i < n; i++) {
+                const int dr = (k >> 8) * 17 - kept[i][0], dg = (k >> 4 & 15) * 17 - kept[i][1], db = (k & 15) * 17 - kept[i][2];
+                const int d = dr * dr + dg * dg + db * db;
+                if (d < best) best = d, index[k] = (uint8_t)i;
+            }
         }
     }
 }
 
-/* Core 0: black until released (the game's start-up, between the welcome
- * screen and its first frame: VRAM half drawn) */
+/* Core 0: black until released (the game's start-up, between the loading
+ * page and its first frame: VRAM half drawn) */
 void Video_HoldBlack(bool on) {
     if (hold_black == on) return;
     hold_black = on;
@@ -295,6 +385,9 @@ void Video_HoldBlack(bool on) {
 }
 
 void PsxVideo_Init(void) {
+    psxv_init();
+    psxv_set_mode(OUT_W, OUT_H);
+    psxv_set_audio_sample_rate(44100);
     psxv_set_line_callback(on_line);
     psxv_set_vsync_callback(on_vsync);
 }
@@ -338,11 +431,17 @@ static inline void stream_start(const uint32_t *src, uint32_t *dst, uint32_t wor
 
 volatile uint32_t psxv_stream_rescues;
 
-static void stream_abort(void) {
+static void __not_in_flash_func(stream_abort)(void) {
     dma_channel_abort(stream_ch);
     xip_ctrl_hw->stream_ctr = 0;
     /* leftover words would be read first by the next stream */
     while (!(xip_ctrl_hw->stat & XIP_STAT_FIFO_EMPTY_BITS)) (void)xip_aux_hw->stream;
+}
+
+static void __not_in_flash_func(stream_drop)(void) {
+    if (stream_row < 0) return;
+    stream_abort();
+    stream_row = -1;
 }
 
 /* Core 1, before the scanout loop starts: claim a channel and check that
@@ -373,17 +472,32 @@ void Video_StreamInit(void) {
 }
 
 static inline void __attribute__((always_inline)) expand_row(uint16_t *line) {
-    for (int j = 0; j < PSXV_OUT_W; j += 4) {
+    for (int j = 0; j < OUT_W; j += 4) {
         uint16_t a = line[xmap[j]], b = line[xmap[j + 1]], c = line[xmap[j + 2]], d = line[xmap[j + 3]];
         line[j] = a; line[j + 1] = b; line[j + 2] = c; line[j + 3] = d;
     }
 }
 
+/* 640 palette pixels at the slot's tail into the 15-bit row, in place: the
+ * front is written no sooner than its pixels were read */
+static void __not_in_flash_func(ui_row)(uint16_t *line, const uint32_t *src) {
+    const uint16_t *p = ui_pal[ui_pal_front];
+    uint32_t *dst = (uint32_t *)line;
+    for (int i = 0; i < OUT_W / 4; i++) {
+        const uint32_t s = src[i];
+        dst[2 * i] = p[s & 0xff] | (uint32_t)p[(s >> 8) & 0xff] << 16;
+        dst[2 * i + 1] = p[(s >> 16) & 0xff] | (uint32_t)p[s >> 24] << 16;
+    }
+}
+#define UI_TAIL(line) ((uint32_t *)(void *)((uint8_t *)(line) + OUT_W))
+
 /* The scanout row in flight has landed: account for it. */
 static inline void stream_retire(void) {
     /* a vblank during the transfer restarted the frame: drop the row */
     if (stream_row_seq == frame_seq && fill_row == stream_row) {
-        if (frame_expand) expand_row(line_buf[stream_row % NBUF]);
+        uint16_t *line = line_buf[stream_row % NBUF];
+        if (frame_ui) ui_row(line, UI_TAIL(line));
+        else if (frame_expand) expand_row(line);
         fill_row = stream_row + 1;
     }
     stream_row = -1;
@@ -416,10 +530,66 @@ void __not_in_flash_func(Video_TexWait)(void) {
     tex_inflight = false;
 }
 
+/* fill_one() for the menus' screen: a row a line, twice the game's rate. The
+ * next row is on its way while the last one goes through the palette; a row
+ * the beam has passed is left out, so that one delay costs a few rows and
+ * not the rest of the frame. */
+static bool __not_in_flash_func(ui_fill)(void) {
+    const uint32_t seq = frame_seq;
+    int done = -1;
+    if (stream_row >= 0) {
+        const uint32_t t0 = time_us_32();
+        while (dma_channel_is_busy(stream_ch)) {
+            if (stream_row_seq == seq && stream_row > beam_row + 5) return false;
+            if (stream_row_seq != frame_seq) {
+                stream_abort();
+                stream_row = -1;
+                break;
+            }
+            if (stream_row <= beam_row + 2 && time_us_32() - t0 > 12) {
+                /* core 0 draws without a pause, and its accesses go before
+                 * the stream's: the rest by the CPU, which gets its turn */
+                const uint32_t left = dma_channel_hw_addr(stream_ch)->transfer_count & 0xFFFFu;
+                stream_abort();
+                const uint32_t *src = (const uint32_t *)(frame_ui + stream_row * OUT_W);
+                uint32_t *dst = UI_TAIL(line_buf[stream_row % NBUF]);
+                for (uint32_t i = OUT_W / 4 - left; i < OUT_W / 4; i++) dst[i] = src[i];
+                psxv_stream_rescues++;
+                break;
+            }
+        }
+        if (stream_row >= 0 && stream_row_seq == seq && fill_row == stream_row) done = stream_row;
+        stream_row = -1;
+    }
+    int row = done >= 0 ? done + 1 : fill_row;
+    if (row <= beam_row + 1 && beam_row >= 0) row = beam_row + 2;
+    const bool more = frame_on && row < frame_rows && row <= beam_row + FILL_AHEAD;
+    if (more) {
+        const uint32_t *src = (const uint32_t *)(frame_ui + row * OUT_W);
+        if (stream_ch < 0) {
+            ui_row(line_buf[row % NBUF], src);
+            if (seq == frame_seq) fill_row = row + 1;
+            return true;
+        }
+        xip_cache_clean_range((uintptr_t)src - XIP_BASE, OUT_W);
+        if (tex_inflight) {
+            while (dma_channel_is_busy(stream_ch)) tight_loop_contents();
+            tex_inflight = false;
+        }
+        stream_row = row;
+        stream_row_seq = seq;
+        stream_start(src, UI_TAIL(line_buf[row % NBUF]), OUT_W / 4);
+    }
+    if (done >= 0) ui_row(line_buf[done % NBUF], UI_TAIL(line_buf[done % NBUF]));
+    if (seq == frame_seq) fill_row = more ? row : done >= 0 ? done + 1 : fill_row;
+    return more || done >= 0;
+}
+
 /* Copy the next scanout row into the ring if the beam needs it. Returns
  * false when the ring is far enough ahead (or nothing is shown, or the
  * row in flight has not landed yet). */
 static inline bool __attribute__((always_inline)) fill_one(void) {
+    if (__builtin_expect(frame_ui != NULL, 0)) return ui_fill();
     if (stream_row >= 0) {
         /* the beam is about to reach the row in flight: wait for it rather
          * than issue more PSRAM reads that would starve the stream further */
@@ -451,17 +621,16 @@ static inline bool __attribute__((always_inline)) fill_one(void) {
 copy:;
     uint32_t seq = frame_seq;
     int row = fill_row;
-    if (!frame_on || row >= PSXV_OUT_H / 2 || row > beam_row + FILL_AHEAD) return false;
+    if (!frame_on || row >= frame_rows || row > beam_row + FILL_AHEAD) return false;
     bool urgent = row <= beam_row + 2;
     if (frame_sram && row >= frame_sram_r0 && row < frame_sram_r1) {
         /* the line callback reads this row straight from SRAM */
         if (seq == frame_seq) fill_row = row + 1;
         return true;
     }
-    int y = (frame_y + row) & (VRAM_H - 1);
-    const uint32_t *src = (const uint32_t *)&frame_base[y * frame_pitch + frame_src_x];
+    const uint32_t *src = (const uint32_t *)&vram[((frame_y + row) & (VRAM_H - 1)) * VRAM_PITCH + frame_src_x];
     uint16_t *dst16 = &line_buf[row % NBUF][frame_pad];
-    int n = frame_copy_px;
+    const int n = frame_copy_px;
     if (stream_ch >= 0 && !urgent && !(((uintptr_t)src | (uintptr_t)dst16) & 3)) {
         /* the stream bypasses the cache: commit any pending writes first */
         xip_cache_clean_range((uintptr_t)src - XIP_BASE, (uint32_t)n * 2);
@@ -576,23 +745,12 @@ static uint32_t stat_frames, stat_worst_us;
 
 /* "~VERB~" on the UART: full diagnostics in the perf log (they take long
  * enough to print to cost a frame or two per report) */
-volatile bool psxv_perf_verbose;
-#define PV(...) do { if (psxv_perf_verbose) printf(__VA_ARGS__); } while (0)
+#define PV(...) do { if (frank_verbose) printf(__VA_ARGS__); } while (0)
 
 static void frame_stats(uint64_t work_us) {
     stat_work_us += work_us;
     if (work_us > stat_worst_us) stat_worst_us = (uint32_t)work_us;
     stat_frames++;
-#ifdef CASTLE_PROFILE
-    {
-        /* profile the first slow-raster frame after boot (stage banners etc.) */
-        extern void profiler_trigger(void);
-        static uint32_t prev_prim;
-        uint32_t pu = gpu_prim_us;
-        if (pu > prev_prim && pu - prev_prim > 8000) profiler_trigger();
-        prev_prim = pu;
-    }
-#endif
     uint64_t now = time_us_64();
     if (!stat_t0) {
         stat_t0 = now;
@@ -674,7 +832,7 @@ static void frame_stats(uint64_t work_us) {
         gq_first_sum = gq_last_sum = gq_full_us = 0;
         if (psxv_late_band[0] | psxv_late_band[1] | psxv_late_band[2] | psxv_late_band[3] | psxv_late_band[4] |
             psxv_late_band[5] | psxv_late_band[6] | psxv_late_band[7]) {
-            printf("[perf] late rows by band of 32: %lu %lu %lu %lu %lu %lu %lu %lu\n",
+            printf("[perf] late rows by band of 64: %lu %lu %lu %lu %lu %lu %lu %lu\n",
                    (unsigned long)psxv_late_band[0], (unsigned long)psxv_late_band[1], (unsigned long)psxv_late_band[2],
                    (unsigned long)psxv_late_band[3], (unsigned long)psxv_late_band[4], (unsigned long)psxv_late_band[5],
                    (unsigned long)psxv_late_band[6], (unsigned long)psxv_late_band[7]);
@@ -866,6 +1024,25 @@ static void fx_frame(uint32_t work_us) {
     }
 }
 
+/* the frame counter: frames in the last second */
+bool video_show_fps;
+static void fps_count(void) {
+    static uint32_t t0, n;
+    n++;
+    const uint32_t now = time_us_32();
+    if (now - t0 < 1000000) return;
+    const uint32_t fps = (n * 1000000u + (now - t0) / 2) / (now - t0);
+    t0 = now, n = 0;
+    if (!video_show_fps) {
+        fps_w = 0;
+        return;
+    }
+    const uint32_t a = fps / 10 % 10, b = fps % 10;
+    for (int r = 0; r < FPS_FONT_H; r++)
+        fps_bits[r] = (uint32_t)fps_font[a][r] << 24 | (uint32_t)fps_font[b][r] << (24 - FPS_FONT_W);
+    fps_w = 2 * FPS_FONT_W;
+}
+
 int Psyz_VideoVSync(int mode) {
     if (mode < 0) return (int)vblank_count;
     /* horizontal lines since the last vsync, 63.5 us each (NTSC) */
@@ -915,10 +1092,6 @@ int Psyz_VideoVSync(int mode) {
         Audio_FrameFill();
         stat_spu_us += time_us_64() - t_spu;
         frame_stats(time_us_64() - last_vsync_us);
-#ifdef CASTLE_PROFILE
-        extern void profiler_poll(void);
-        profiler_poll();
-#endif
         {
             /* frames that reached the vblank wait too late: what VSync did */
             uint32_t at = (uint32_t)(time_us_64() - last_vsync_us);
@@ -950,10 +1123,9 @@ int Psyz_VideoVSync(int mode) {
         }
         last_vsync_us = time_us_64();
         psxv_vsync_ret_us = (uint32_t)last_vsync_us;
-        extern void platform_usb_poll(void);
-        platform_usb_poll(); /* keyboard: once per frame, on the game thread */
-        extern void Settings_Frame(void);
-        Settings_Frame(); /* input; the settings menu (F12) pauses here */
+        fps_count();
+        extern void fw_ui_frame(void);
+        fw_ui_frame(); /* the watchdog, the console, input; F12's menu pauses here */
         {
             extern volatile uint32_t audio_frame_us, sd_frame_reads;
             audio_frame_us = sd_frame_reads = 0;

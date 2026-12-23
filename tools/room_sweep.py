@@ -25,7 +25,7 @@ from castle_cmd import (Castle, grab, PAD_CROSS, PAD_DOWN, PAD_LEFT,  # noqa: E4
 
 STAGES = ("no0 no1 lib cat no2 chi dai np3 cen no4 are top nz0 nz1 wrp no3 dre "
           "rno0 rno1 rlib rcat rno2 rchi rdai rno3 rcen rno4 rare rtop rnz0 rnz1 "
-          "rwrp bo1 bo3 rbo0 rbo3 rbo4 rbo7").split()
+          "rwrp mar bo1 bo3 rbo0 rbo3 rbo4 rbo7").split()
 
 # what the player does in each room: (pad bits, frames)
 POKE = [

@@ -412,7 +412,9 @@ volatile uint32_t gpu_prim_us, gpu_vram_us, gpu_prims;
 /* (gpu_fence), so the cores never touch GPU state at the same time.   */
 /* ================================================================== */
 
-#define GQ_WORDS 8192 /* 32 KB; a busy SOTN frame queues ~5k words */
+/* 16 KB; a busy SOTN frame queues ~5k words, drawn as they come: 32 KB was no
+ * faster in any room measured */
+#define GQ_WORDS 4096
 static uint32_t gq[GQ_WORDS] __attribute__((aligned(4)));
 static volatile uint32_t gq_head, gq_tail; /* word counters, wrap modulo 2^32 */
 static volatile bool gq_exec;             /* core 1 is executing a command */
@@ -430,17 +432,16 @@ extern volatile uint32_t psxv_vsync_ret_us;
 static uint32_t gq_first_at, gq_last_at;
 volatile uint32_t gq_first_sum, gq_last_sum, gq_full_us;
 
-/* The welcome screen (shell.c) is scanned out of PSRAM by core 1 between
+/* The loading page (src/fw/fw_ui.c) is scanned out of PSRAM by core 1 between
  * its other work. The game's first GPU commands (VRAM clears and uploads)
- * keep core 1 too busy for that, and the welcome showed torn for ~0.2 s
- * before the game's first frame: it goes as soon as the game draws, and
- * the screen stays black until that frame (settings.c). */
-extern bool shell_active;
-extern void shell_handover(void);
+ * keep core 1 too busy for that: the page goes as soon as the game draws, and
+ * the screen stays black until its first frame. */
+extern bool fw_ui_page_up;
+extern void fw_ui_handover(void);
 
 /* hdr words, then payload words */
 static void gq_push2(uint32_t type, const uint32_t *w, uint32_t n, const uint32_t *p, uint32_t pn) {
-    if (__builtin_expect(shell_active, 0)) shell_handover();
+    if (__builtin_expect(fw_ui_page_up, 0)) fw_ui_handover();
     uint32_t total = n + pn;
     uint32_t now = time_us_32() - psxv_vsync_ret_us;
     if (!gq_first_at) gq_first_at = now ? now : 1;
