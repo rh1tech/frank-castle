@@ -1,10 +1,11 @@
+<a href="https://frank2350.com/"><img src="https://raw.githubusercontent.com/rh1tech/frank/master/.github/frank-banner.svg" alt="FRANK: small boards that run old computers and consoles. frank2350.com, rh1.tech, by Mikhail Matveev" width="100%"></a>
+
+<p align="center"><a href="https://frank2350.com/"><b>frank2350.com</b></a> · <a href="https://frank2350.com/firmware">All firmware</a> · <a href="https://rh1.tech/">rh1.tech</a></p>
+
 # frank-castle
 
-Official page: **[frank.rh1.tech](https://frank.rh1.tech/)**, the hub for all
-FRANK boards and firmware.
-
 Castlevania: Symphony of the Night running on a single RP2350, on the
-**[FRANK](https://frank.rh1.tech/)** M2 board and its relatives: HDMI picture
+**[FRANK](https://frank2350.com/)** M2 board and its relatives: HDMI picture
 and sound (or the board's DAC), a USB or PS/2 keyboard, a gamepad, and the game read straight from your own
 disc image on the microSD card.
 
@@ -70,7 +71,7 @@ An RP2350 board with 8 MB of PSRAM, 16 MB of flash (the firmware is about
 
 | Image | Board |
 |---|---|
-| `m2` | **[FRANK](https://frank.rh1.tech/)** M2, the [Murmulator](https://murmulator.ru) M2 and other boards with its layout |
+| `m2` | **[FRANK](https://frank2350.com/)** M2, the [Murmulator](https://murmulator.ru) M2 and other boards with its layout |
 | `na`, `nb` | FRANK Next, revision A and B |
 | `fz`, `fn` | FRANK Z0, FRANK Nano |
 | `c2` | FRANK Core 2 / Core 2U |
