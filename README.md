@@ -90,10 +90,10 @@ The game runs at 504 MHz only.
 
 ## Installing
 
-1. Flash your board's image, `m2_frank-castle_2_00.uf2` for the M2, from the
-   [releases](https://github.com/rh1tech/frank-castle/releases): hold
-   BOOTSEL, plug the board in and copy the file to the RP2350 drive, or use
-   `picotool load -f m2_frank-castle_2_00.uf2`.
+1. Build your board's image from your own disc (see *Building*): there are no
+   ready images to download, because a built one has parts of the game in it.
+   Hold BOOTSEL, plug the board in and copy the file to the RP2350 drive, or
+   use `picotool load -f`.
 2. Copy your dump of the USA disc (SLUS-00067, BIN/CUE, MODE2/2352) into
    `/castle/` on a FAT32 or exFAT card:
 
@@ -103,7 +103,8 @@ The game runs at 504 MHz only.
    ```
 3. Power the board on.
 
-No game data is included in this repository or in its releases. The game's
+A built image contains the game's texts and the room and sprite layouts that
+the build takes from the disc, so do not pass it on. The game's
 saves go to `/castle/bu00/` (1.00's are used as they are), the settings to
 `/frank-castle.ini`. 1.00's key and button bindings are taken over from
 `/castle/castle.cfg`.
@@ -262,5 +263,6 @@ frank-castle is released under the GNU Affero General Public License, version
   HID parser), BSD (FatFs, the microSD driver, the Pico SDK and its PIO
   programs), public domain (pico_hdmi, dlmalloc).
 
-Castlevania and its data belong to Konami. Nothing from the game is included;
-you need your own copy.
+Castlevania and its data belong to Konami. The code is a decompilation of the
+game and has its texts in it; the disc's other data is not in this repository.
+You need your own copy.
